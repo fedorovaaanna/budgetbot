@@ -6,11 +6,12 @@ from parser import category_match
 
 async def add_category(user_id: int, type_: str, name: str, aliases: str = ""):
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
+        cur = await db.execute("""
         INSERT INTO categories (user_id, type, name, aliases, is_active, created_at, updated_at)
         VALUES (?, ?, ?, ?, 1, ?, ?)
         """, (user_id, type_, name, aliases, now_local().isoformat(), now_local().isoformat()))
         await db.commit()
+        return cur.lastrowid
 
 
 async def get_categories(user_id: int, type_: str | None = None, active_only: bool = True):

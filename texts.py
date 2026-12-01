@@ -38,7 +38,11 @@ def format_help():
         "/family_create — создать семейный бюджет\n"
         "/family_join КОД — присоединиться к семейному бюджету\n"
         "/categories — личные категории\n"
-        "/family_categories — семейные категории"
+        "/family_categories — семейные категории\n\n"
+        "Автоучёт оплат Apple Pay:\n"
+        "/autopay — подключить и получить инструкцию для iPhone\n"
+        "/pending — неразобранные оплаты\n"
+        "/autopay_currency GEL — основная валюта"
     )
 
 

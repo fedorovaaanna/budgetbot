@@ -1,6 +1,7 @@
 import json
+from datetime import datetime
 import aiosqlite
-from config import DB_PATH
+from config import DB_PATH, TZ
 from utils import cutoff_year_month, now_local
 
 
@@ -26,6 +27,12 @@ async def cleanup_old_transactions():
 
     for family_id, year, month in family_months:
         await summarize_and_delete_family_month(family_id, year, month)
+
+    # Сырые записи автоучёта оплат храним столько же, сколько подробные операции
+    cutoff_iso = datetime(cutoff_year, cutoff_month, 1, tzinfo=TZ).isoformat()
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM auto_payments WHERE created_at < ?", (cutoff_iso,))
+        await db.commit()
 
 
 async def summarize_rows(rows):

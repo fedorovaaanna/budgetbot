@@ -5,22 +5,39 @@ from services.categories import detect_personal_category
 from services.family import get_user_family, detect_family_category
 
 
-async def save_personal_transaction(user_id: int, data: dict):
+async def insert_personal_transaction(
+    user_id: int,
+    category_id,
+    category_name: str,
+    amount: float,
+    type_: str,
+    comment: str,
+    is_extra: int = 0,
+    source: str = "manual",
+) -> int:
     year, month = current_year_month()
-    category_id, category_name, cleaned_comment = await detect_personal_category(user_id, data["type"], data["comment"])
 
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
+        cur = await db.execute("""
         INSERT INTO transactions (
             user_id, category_id, category_name_snapshot,
-            amount, type, comment, is_extra, year, month, created_at
+            amount, type, comment, is_extra, year, month, created_at, source
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
-            user_id, category_id, category_name, data["amount"], data["type"],
-            cleaned_comment, data["is_extra"], year, month, now_local().isoformat(),
+            user_id, category_id, category_name, amount, type_,
+            comment, is_extra, year, month, now_local().isoformat(), source,
         ))
         await db.commit()
+        return cur.lastrowid
+
+
+async def save_personal_transaction(user_id: int, data: dict):
+    category_id, category_name, cleaned_comment = await detect_personal_category(user_id, data["type"], data["comment"])
+    await insert_personal_transaction(
+        user_id, category_id, category_name, data["amount"], data["type"],
+        cleaned_comment, data["is_extra"],
+    )
     return category_name, cleaned_comment
 
 

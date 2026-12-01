@@ -208,4 +208,57 @@ async def init_db():
         )
         """)
 
+        cur = await db.execute("PRAGMA table_info(transactions)")
+        transactions_cols = {row[1] for row in await cur.fetchall()}
+        if "source" not in transactions_cols:
+            await db.execute("ALTER TABLE transactions ADD COLUMN source TEXT DEFAULT 'manual'")
+
+        # Автоучёт оплат Apple Pay
+        await db.execute("""
+        CREATE TABLE IF NOT EXISTS autopay_settings (
+            user_id INTEGER PRIMARY KEY,
+            token TEXT NOT NULL UNIQUE,
+            base_currency TEXT NOT NULL DEFAULT 'GEL',
+            created_at TEXT NOT NULL
+        )
+        """)
+
+        # Запомненные ответы: «этот продавец → эта личная категория»
+        await db.execute("""
+        CREATE TABLE IF NOT EXISTS merchant_rules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            merchant_key TEXT NOT NULL,
+            category_id INTEGER NOT NULL,
+            created_at TEXT,
+            updated_at TEXT,
+            UNIQUE(user_id, merchant_key)
+        )
+        """)
+
+        # Каждая пришедшая с iPhone оплата.
+        # status: new | need_amount | pending_category | recorded | ignored
+        await db.execute("""
+        CREATE TABLE IF NOT EXISTS auto_payments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            merchant_raw TEXT,
+            merchant_key TEXT,
+            card TEXT,
+            amount_raw TEXT,
+            amount REAL,
+            currency TEXT,
+            type TEXT NOT NULL DEFAULT 'expense',
+            status TEXT NOT NULL,
+            transaction_id INTEGER,
+            message_id INTEGER,
+            created_at TEXT NOT NULL
+        )
+        """)
+
+        await db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_auto_payments_user_created
+        ON auto_payments(user_id, created_at)
+        """)
+
         await db.commit()

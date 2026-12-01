@@ -86,11 +86,12 @@ async def history_handler(message: Message):
         return
 
     text = "🧾 Личная история:\n\n"
-    for type_, is_extra, amount, category, comment, created_at in rows:
+    for type_, is_extra, amount, category, comment, created_at, source in rows:
         dt = datetime.fromisoformat(created_at).astimezone(TZ).strftime("%d.%m %H:%M")
         sign = tx_sign(type_, is_extra)
         comment_text = f" — {comment}" if comment else ""
-        text += f"{dt} | {sign}{money(amount)} | {category}{comment_text}\n"
+        mark = "💳 " if source == "auto" else ""
+        text += f"{dt} | {mark}{sign}{money(amount)} | {category}{comment_text}\n"
 
     await message.answer(text, reply_markup=main_kb)
 
