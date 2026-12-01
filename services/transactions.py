@@ -1,3 +1,5 @@
+from datetime import datetime
+
 import aiosqlite
 from config import DB_PATH
 from utils import now_local, current_year_month
@@ -14,8 +16,9 @@ async def insert_personal_transaction(
     comment: str,
     is_extra: int = 0,
     source: str = "manual",
+    created_at: datetime | None = None,
 ) -> int:
-    year, month = current_year_month()
+    created_at = created_at or now_local()
 
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("""
@@ -26,10 +29,46 @@ async def insert_personal_transaction(
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             user_id, category_id, category_name, amount, type_,
-            comment, is_extra, year, month, now_local().isoformat(), source,
+            comment, is_extra, created_at.year, created_at.month, created_at.isoformat(), source,
         ))
         await db.commit()
         return cur.lastrowid
+
+
+async def set_personal_transaction_category(user_id: int, transaction_id, category_id: int, category_name: str):
+    if not transaction_id:
+        return 0
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+        UPDATE transactions SET category_id = ?, category_name_snapshot = ?
+        WHERE id = ? AND user_id = ?
+        """, (category_id, category_name, transaction_id, user_id))
+        await db.commit()
+        return cur.rowcount
+
+
+async def set_personal_transaction_amount(user_id: int, transaction_id, amount: float):
+    if not transaction_id:
+        return 0
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "UPDATE transactions SET amount = ? WHERE id = ? AND user_id = ?",
+            (amount, transaction_id, user_id),
+        )
+        await db.commit()
+        return cur.rowcount
+
+
+async def delete_personal_transaction(user_id: int, transaction_id):
+    if not transaction_id:
+        return 0
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "DELETE FROM transactions WHERE id = ? AND user_id = ?",
+            (transaction_id, user_id),
+        )
+        await db.commit()
+        return cur.rowcount
 
 
 async def save_personal_transaction(user_id: int, data: dict):

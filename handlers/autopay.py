@@ -2,6 +2,7 @@ import re
 
 from aiogram import Router, F
 from aiogram.dispatcher.event.bases import SkipHandler
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery
@@ -16,8 +17,6 @@ from services.categories import add_category
 from services.autopay import (
     ensure_autopay_settings,
     set_base_currency,
-    ingest_url,
-    format_autopay_instructions,
     get_auto_payment,
     get_auto_payment_by_message,
     get_latest_need_amount,
@@ -26,18 +25,33 @@ from services.autopay import (
     assign_auto_category,
     ignore_auto_payment,
     apply_amount_answer,
+    recover_stuck_payment,
+    edit_auto_message,
+)
+from services.autopay_ui import (
+    format_autopay_instructions,
     category_keyboard,
     change_keyboard,
-    format_auto_line,
+    need_amount_keyboard,
     need_amount_text,
     pending_category_text,
     assigned_text,
-    edit_auto_message,
+    ignored_text,
 )
 
 router = Router()
 
 NO_ACCESS_TEXT = "⛔ Тестовый доступ закончился. Используйте /pay."
+ALREADY_HANDLED_TEXT = "Эта оплата уже разобрана или не найдена."
+BARE_AMOUNT_RE = r"^\s*\d+(?:[.,]\d{1,2})?\s*$"
+
+
+async def safe_edit_text(message: Message, text: str, reply_markup=None):
+    """Повторное нажатие той же кнопки даёт «message is not modified» — это не ошибка."""
+    try:
+        await message.edit_text(text, reply_markup=reply_markup)
+    except TelegramBadRequest:
+        pass
 
 
 @router.message(Command("autopay"))
@@ -55,11 +69,11 @@ async def autopay_handler(message: Message):
 async def autopay_reset_handler(message: Message):
     user_id = await get_internal_user_id(message.from_user.id)
     token, _ = await ensure_autopay_settings(user_id, regenerate=True)
-    url = ingest_url(token) or f"/ingest/{token}"
     await message.answer(
-        "🔑 Создала новую ссылку. Старая больше не работает.\n"
-        "Замените ссылку в действии «Получить содержимое URL» в «Командах»:\n\n"
-        f"{url}",
+        "🔑 Создала новый ключ. Старый больше не работает.\n"
+        "Замените его в заголовке Authorization в действии «Получить содержимое URL» "
+        "в «Командах» (значение: Bearer и через пробел ключ):\n\n"
+        f"{token}",
         disable_web_page_preview=True,
     )
 
@@ -92,8 +106,13 @@ async def pending_handler(message: Message):
     _, base_currency = await ensure_autopay_settings(user_id)
 
     for ap in reversed(rows):
+        if ap["status"] in ("new", "finalizing"):
+            # застряла после ошибки — дообрабатываем, сообщение придёт отдельно
+            await recover_stuck_payment(message.bot, user_id, ap, base_currency)
+            continue
+
         if ap["status"] == "need_amount":
-            msg = await message.answer(need_amount_text(ap, base_currency))
+            msg = await message.answer(need_amount_text(ap, base_currency), reply_markup=need_amount_keyboard(ap["id"]))
         else:
             msg = await message.answer(
                 pending_category_text(ap),
@@ -114,17 +133,27 @@ async def autopay_choose_category(callback: CallbackQuery, state: FSMContext):
         return
 
     ap = await get_auto_payment(user_id, auto_id)
-    if not ap or ap["status"] in ("ignored", "need_amount", "new"):
-        await callback.answer("Эта оплата уже разобрана или не найдена.", show_alert=True)
+    if not ap:
+        await callback.answer(ALREADY_HANDLED_TEXT, show_alert=True)
         return
 
     if choice == "skip":
-        await ignore_auto_payment(user_id, ap)
-        await callback.message.edit_text(f"💳 {format_auto_line(ap)}\n🚫 Не учитываю")
+        if not await ignore_auto_payment(user_id, ap):
+            await callback.answer(ALREADY_HANDLED_TEXT, show_alert=True)
+            return
+        await safe_edit_text(callback.message, ignored_text(ap))
         await callback.answer("Убрала из бюджета")
         return
 
+    if ap["status"] not in ("pending_category", "recorded"):
+        await callback.answer(ALREADY_HANDLED_TEXT, show_alert=True)
+        return
+
     if choice == "new":
+        current_state = await state.get_state()
+        if current_state and not current_state.startswith(AutoPay.__name__):
+            await callback.answer("Сначала закончите текущую настройку.", show_alert=True)
+            return
         await state.set_state(AutoPay.new_category)
         await state.update_data(auto_id=auto_id)
         await callback.message.answer(
@@ -140,11 +169,12 @@ async def autopay_choose_category(callback: CallbackQuery, state: FSMContext):
 
     result = await assign_auto_category(callback.bot, user_id, ap, int(choice))
     if not result:
-        await callback.answer("Категория не найдена.", show_alert=True)
+        await callback.answer("Не получилось: оплата уже отменена или категория удалена.", show_alert=True)
         return
 
     category_name, applied = result
-    await callback.message.edit_text(
+    await safe_edit_text(
+        callback.message,
         assigned_text(ap, category_name, applied),
         reply_markup=change_keyboard(auto_id),
     )
@@ -163,17 +193,26 @@ async def autopay_edit_category(callback: CallbackQuery):
 
     ap = await get_auto_payment(user_id, auto_id)
     if not ap or ap["status"] != "recorded":
-        await callback.answer("Эта оплата не найдена.", show_alert=True)
+        await callback.answer(ALREADY_HANDLED_TEXT, show_alert=True)
         return
 
-    await callback.message.edit_reply_markup(
-        reply_markup=await category_keyboard(user_id, auto_id, ap["type"])
-    )
+    try:
+        await callback.message.edit_reply_markup(
+            reply_markup=await category_keyboard(user_id, auto_id, ap["type"])
+        )
+    except TelegramBadRequest:
+        pass
     await callback.answer("Выберите категорию")
 
 
 @router.message(AutoPay.new_category)
 async def autopay_new_category_handler(message: Message, state: FSMContext):
+    # Число — это ответ на вопрос о сумме, а не название категории:
+    # выходим из состояния и отдаём сообщение обработчику суммы ниже
+    if parse_bare_amount(message.text or "") is not None:
+        await state.clear()
+        raise SkipHandler()
+
     user_id = await get_internal_user_id(message.from_user.id)
     data = await state.get_data()
     await state.clear()
@@ -181,8 +220,13 @@ async def autopay_new_category_handler(message: Message, state: FSMContext):
     parsed = parse_category_line(message.text or "")
     ap = await get_auto_payment(user_id, data.get("auto_id", 0))
 
-    if not parsed or not ap:
-        await message.answer("Не получилось. Попробуйте ещё раз через /pending")
+    if not parsed:
+        await message.answer("Не поняла название. Попробуйте ещё раз через /pending")
+        return
+
+    # Пока писали название, оплату могли отменить кнопкой «Не учитывать»
+    if not ap or ap["status"] not in ("pending_category", "recorded") or not ap["transaction_id"]:
+        await message.answer(ALREADY_HANDLED_TEXT)
         return
 
     name, aliases = parsed
@@ -190,7 +234,7 @@ async def autopay_new_category_handler(message: Message, state: FSMContext):
     result = await assign_auto_category(message.bot, user_id, ap, category_id)
 
     if not result:
-        await message.answer(f"Добавила категорию «{name}», но не смогла привязать оплату.")
+        await message.answer(f"Добавила категорию «{name}», но оплата уже отменена.")
         return
 
     category_name, applied = result
@@ -202,7 +246,7 @@ async def autopay_new_category_handler(message: Message, state: FSMContext):
     await message.answer(f"Добавила категорию «{category_name}» и записала в неё оплату.")
 
 
-@router.message(F.text.regexp(r"^\s*\d+(?:[.,]\d{1,2})?\s*$"))
+@router.message(F.text.regexp(BARE_AMOUNT_RE))
 async def autopay_amount_answer(message: Message):
     """
     Число без знака — ответ на сообщение об оплате с iPhone: досылает сумму
@@ -215,7 +259,8 @@ async def autopay_amount_answer(message: Message):
     if amount is not None and await has_access(user_id):
         if message.reply_to_message:
             ap = await get_auto_payment_by_message(user_id, message.reply_to_message.message_id)
-        else:
+        # Ответ на старое сообщение (после /pending у оплаты новое) или просто число
+        if not ap:
             ap = await get_latest_need_amount(user_id)
 
     if not ap:

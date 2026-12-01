@@ -6,7 +6,11 @@
 Модуль без зависимостей от бота, чтобы его можно было тестировать отдельно.
 """
 
+import math
 import re
+
+# Максимальная правдоподобная сумма одной оплаты: защита от "Infinity" и опечаток
+MAX_AMOUNT = 10_000_000
 
 CURRENCY_SYMBOLS = {
     "₾": "GEL",
@@ -19,6 +23,20 @@ CURRENCY_SYMBOLS = {
     "֏": "AMD",
     "₼": "AZN",
     "₴": "UAH",
+}
+
+# "CA$12" — это не доллары США: префикс перед "$" важнее самого символа
+DOLLAR_PREFIXES = {
+    "US": "USD",
+    "CA": "CAD",
+    "C": "CAD",
+    "A": "AUD",
+    "AU": "AUD",
+    "NZ": "NZD",
+    "HK": "HKD",
+    "S": "SGD",
+    "SG": "SGD",
+    "MX": "MXN",
 }
 
 CURRENCY_WORDS = {
@@ -37,8 +55,28 @@ STOP_TOKENS = {
 
 MINUS_CHARS = "-−–—"
 
+# Управляющие символы, переводы строк и невидимые символы направления текста
+UNSAFE_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+
+
+def sanitize_text(value, max_len: int) -> str:
+    """Однострочный текст из недоверенного источника: без переводов строк и управляющих символов."""
+    if value is None:
+        return ""
+    text = UNSAFE_CHARS_RE.sub(" ", str(value))
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:max_len]
+
 
 def _detect_currency(text: str):
+    m = re.search(r"(?<![A-Za-z])([A-Za-z]{1,2})\$", text)
+    if m and m.group(1).upper() in DOLLAR_PREFIXES:
+        return DOLLAR_PREFIXES[m.group(1).upper()]
+
+    m = re.search(r"(?<![A-Za-z])([A-Za-z]{3})(?![A-Za-z])", text)
+    if m:
+        return m.group(1).upper()
+
     for symbol, code in CURRENCY_SYMBOLS.items():
         if symbol in text:
             return code
@@ -48,11 +86,11 @@ def _detect_currency(text: str):
         if word in lowered:
             return code
 
-    m = re.search(r"(?<![A-Za-z])([A-Za-z]{3})(?![A-Za-z])", text)
-    if m:
-        return m.group(1).upper()
-
     return None
+
+
+def is_valid_amount(value) -> bool:
+    return value is not None and math.isfinite(value) and 0 < value <= MAX_AMOUNT
 
 
 def _normalize_number(num: str):
@@ -88,8 +126,9 @@ def parse_wallet_amount(raw):
     """
     Возвращает (amount, currency, is_negative).
 
-    amount = None, если суммы нет или она нулевая (так бывает у карт,
-    по которым банк не передаёт сумму в Wallet).
+    amount = None, если суммы нет, она нулевая (так бывает у карт, по которым
+    банк не передаёт сумму в Wallet) или неправдоподобная (бесконечность,
+    больше MAX_AMOUNT) — тогда бот спросит сумму у пользователя.
     currency = None, если валюта в строке не указана.
 
     Примеры: "₾12.50", "12,50 ₾", "GEL 1 234,56", "$5.00", "-₾3.00", "12.5".
@@ -102,9 +141,9 @@ def parse_wallet_amount(raw):
 
     if isinstance(raw, (int, float)):
         value = float(raw)
-        if value == 0:
+        if not is_valid_amount(abs(value)):
             return None, None, False
-        return abs(value), None, value < 0
+        return round(abs(value), 2), None, value < 0
 
     text = str(raw).strip()
     if not text:
@@ -120,7 +159,7 @@ def parse_wallet_amount(raw):
     is_negative = any(ch in before_number for ch in MINUS_CHARS)
 
     amount = _normalize_number(m.group(0))
-    if amount is None or amount == 0:
+    if not is_valid_amount(amount):
         return None, currency, False
 
     return round(amount, 2), currency, is_negative
@@ -165,7 +204,7 @@ def merchant_contains(merchant_raw: str, variant: str) -> bool:
 def parse_bare_amount(text: str):
     """Число без знака — ответ пользователя на вопрос о сумме."""
     text = (text or "").strip()
-    if not re.fullmatch(r"\d+(?:[.,]\d{1,2})?", text):
+    if not re.fullmatch(r"\d{1,9}(?:[.,]\d{1,2})?", text):
         return None
     value = float(text.replace(",", "."))
-    return value if value > 0 else None
+    return value if is_valid_amount(value) else None

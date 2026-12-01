@@ -12,10 +12,10 @@ DB_PATH = os.getenv("DB_PATH", "budget.db")
 TZ = ZoneInfo(os.getenv("TIMEZONE", "Asia/Tbilisi"))
 RETENTION_MONTHS = int(os.getenv("RETENTION_MONTHS", "3"))
 
-# Автоучёт оплат Apple Pay: iPhone («Команды») → POST /ingest/<token>
+# Автоучёт оплат Apple Pay: iPhone («Команды») → POST /ingest
 INGEST_ENABLED = os.getenv("INGEST_ENABLED", "1") == "1"
 INGEST_HOST = os.getenv("INGEST_HOST", "127.0.0.1")
-INGEST_PORT = int(os.getenv("INGEST_PORT", "8080"))
+INGEST_PORT = int(os.getenv("INGEST_PORT", "8091"))
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
 DEFAULT_BASE_CURRENCY = os.getenv("BASE_CURRENCY", "GEL").upper()
 
