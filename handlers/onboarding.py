@@ -8,14 +8,22 @@ from texts import START_TEXT
 from keyboards import main_kb
 from parser import parse_category_line
 from services.users import get_internal_user_id
-from services.categories import add_category
+from services.categories import add_category, get_categories
 
 router = Router()
 
 
 @router.message(Command("start"))
 async def start(message: Message, state: FSMContext):
-    await get_internal_user_id(message.from_user.id)
+    user_id = await get_internal_user_id(message.from_user.id)
+    if await get_categories(user_id, active_only=True):
+        await state.clear()
+        await message.answer(
+            "С возвращением! Ваши категории и данные сохранены.\n"
+            "Можно сразу писать операции, например `-40 кофе`, или открыть /help.",
+            reply_markup=main_kb,
+        )
+        return
     await state.set_state(Onboarding.expense_categories)
     await message.answer(START_TEXT)
 

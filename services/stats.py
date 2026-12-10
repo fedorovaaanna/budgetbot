@@ -37,7 +37,7 @@ async def get_personal_budget_carryover(user_id: int, year: int, month: int) -> 
         WHERE t.user_id = ?
           AND t.is_extra = 0
           AND {_month_lt_sql()}
-          AND (t.year > ? OR (t.year = ? AND t.month > ?))
+          AND (t.year > ? OR (t.year = ? AND t.month >= ?))
           AND (? IS NULL OR t.created_at >= ?)
           AND NOT EXISTS (
             SELECT 1
@@ -73,7 +73,7 @@ async def get_family_budget_carryover(family_id: int, year: int, month: int) -> 
         WHERE t.family_id = ?
           AND t.is_extra = 0
           AND {_month_lt_sql()}
-          AND (t.year > ? OR (t.year = ? AND t.month > ?))
+          AND (t.year > ? OR (t.year = ? AND t.month >= ?))
           AND (? IS NULL OR t.created_at >= ?)
           AND NOT EXISTS (
             SELECT 1
@@ -282,12 +282,14 @@ def format_stats(stats: dict, title_prefix: str = "Личный бюджет"):
 async def personal_spent_today(user_id: int):
     start = datetime.combine(datetime.now(TZ).date(), datetime.min.time(), tzinfo=TZ).isoformat()
     end = datetime.combine(datetime.now(TZ).date(), datetime.max.time(), tzinfo=TZ).isoformat()
+    reset_at = await get_user_budget_reset_at(user_id)
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("""
         SELECT SUM(amount)
         FROM transactions
         WHERE user_id = ? AND type = 'expense' AND is_extra = 0 AND created_at BETWEEN ? AND ?
-        """, (user_id, start, end))
+          AND (? IS NULL OR created_at >= ?)
+        """, (user_id, start, end, reset_at, reset_at))
         row = await cur.fetchone()
         return row[0] or 0
 
@@ -295,11 +297,13 @@ async def personal_spent_today(user_id: int):
 async def family_spent_today(family_id: int):
     start = datetime.combine(datetime.now(TZ).date(), datetime.min.time(), tzinfo=TZ).isoformat()
     end = datetime.combine(datetime.now(TZ).date(), datetime.max.time(), tzinfo=TZ).isoformat()
+    reset_at = await get_family_budget_reset_at(family_id)
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("""
         SELECT SUM(amount)
         FROM family_transactions
         WHERE family_id = ? AND type = 'expense' AND is_extra = 0 AND created_at BETWEEN ? AND ?
-        """, (family_id, start, end))
+          AND (? IS NULL OR created_at >= ?)
+        """, (family_id, start, end, reset_at, reset_at))
         row = await cur.fetchone()
         return row[0] or 0

@@ -1,6 +1,6 @@
 import aiosqlite
 from config import DB_PATH
-from utils import now_local
+from utils import now_local, today_str
 
 
 async def get_user_settings(user_id: int):
@@ -99,6 +99,10 @@ async def reset_user_budget_now(user_id: int):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)", (user_id,))
         await db.execute("UPDATE user_settings SET budget_reset_at = ? WHERE user_id = ?", (reset_at, user_id))
+        await db.execute(
+            "DELETE FROM daily_snapshots WHERE scope = 'personal' AND user_id = ? AND date = ?",
+            (user_id, today_str()),
+        )
         await db.commit()
     return reset_at
 
@@ -121,5 +125,9 @@ async def reset_family_budget_now(family_id: int):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("INSERT OR IGNORE INTO family_settings (family_id) VALUES (?)", (family_id,))
         await db.execute("UPDATE family_settings SET budget_reset_at = ? WHERE family_id = ?", (reset_at, family_id))
+        await db.execute(
+            "DELETE FROM daily_snapshots WHERE scope = 'family' AND family_id = ? AND date = ?",
+            (family_id, today_str()),
+        )
         await db.commit()
     return reset_at
