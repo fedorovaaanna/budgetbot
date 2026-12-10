@@ -32,6 +32,7 @@ BASE_CURRENCY=GEL
 Бот поднимает HTTP-приёмник на `INGEST_HOST:INGEST_PORT` (только локально).
 iPhone шлёт `POST /ingest` с заголовком `Authorization: Bearer <ключ>`:
 ключ в заголовке, а не в URL, поэтому не попадает в логи прокси.
+Принимает оплаты Apple Pay (`{"amount": "...", "merchant": "...", "card": "..."}`) и банковские SMS (`{"sms": "...", "sender": "..."}`) с защитой от дублей между ними.
 Если порт занят, бот пишет ошибку в лог и работает без приёмника.
 
 Снаружи — HTTPS через nginx, например `/etc/nginx/sites-available/budgetbot`:

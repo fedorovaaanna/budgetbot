@@ -252,9 +252,15 @@ async def init_db():
             status TEXT NOT NULL,
             transaction_id INTEGER,
             message_id INTEGER,
+            origin TEXT DEFAULT 'wallet',
             created_at TEXT NOT NULL
         )
         """)
+
+        cur = await db.execute("PRAGMA table_info(auto_payments)")
+        auto_payments_cols = {row[1] for row in await cur.fetchall()}
+        if "origin" not in auto_payments_cols:
+            await db.execute("ALTER TABLE auto_payments ADD COLUMN origin TEXT DEFAULT 'wallet'")
 
         await db.execute("""
         CREATE INDEX IF NOT EXISTS idx_auto_payments_user_created

@@ -208,3 +208,148 @@ def parse_bare_amount(text: str):
         return None
     value = float(text.replace(",", "."))
     return value if is_valid_amount(value) else None
+
+
+_SMS_IGNORE_RE = re.compile(
+    r"(?:"
+    r"\b(?:incoming|deposit|credit|refund|cashback|top[\s-]?up|received)\b"
+    r"|зачислени|пополнени|возврат|входящ|ჩარიცხვა"
+    r"|\b(?:otp|one-time|verification|password|passcode|pin|3d[\s-]?s|code)\b"
+    r"|код\s+подтвержд|пароль|კოდი"
+    r"|\b(?:declined|failed|insufficient|rejected|cancelled|canceled|blocked)\b"
+    r"|отклон|недостат|отмен|უარყოფ"
+    r")",
+    re.IGNORECASE,
+)
+
+_SMS_PAYMENT_RE = re.compile(
+    r"^(?:payment|card\s+payment|purchase|cash\s+withdrawal|atm\s+withdrawal|withdrawal|pos|оплата|покупка|списание|снятие)\s*:\s*(.+)$",
+    re.IGNORECASE,
+)
+_SMS_CARD_RE = re.compile(r"^(?:card(?:\s+n(?:o\.?)?)?|карта)\s*[:#]?\s*(.+)$", re.IGNORECASE)
+_SMS_BALANCE_RE = re.compile(r"^(?:balance|avail(?:able)?|остаток|баланс)\s*:", re.IGNORECASE)
+_SMS_DATE_RE = re.compile(r"^(?:date|дата)\s*:|^\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b", re.IGNORECASE)
+_SMS_TRANSFER_RE = re.compile(r"^(?:outgoing\s+transfer|transfer\s+out|исходящий\s+перевод)\b", re.IGNORECASE)
+_SMS_AMOUNT_RE = re.compile(r"^(?:amount|sum|сумма)\s*:\s*(.+)$", re.IGNORECASE)
+
+
+def _sms_bank_label(raw_text: str, sender: str) -> str:
+    if "credo" in f"{sender} {raw_text}".lower():
+        return "Credo"
+    return sanitize_text(sender, 40)
+
+
+def parse_bank_sms(text: str, sender: str = "") -> dict | None:
+    """
+    Разбирает банковские SMS о расходах (оплаты картой, снятия, исходящие переводы).
+    Возвращает dict с amount/currency/merchant/card или None, если SMS нужно проигнорировать.
+    """
+    if not text or not str(text).strip():
+        return None
+
+    raw_text = str(text)
+    # Убираем URL перед проверкой стоп-слов (короткие ссылки вроде mycredo.page.link/Pdk)
+    text_no_urls = re.sub(r"https?://\S+", " ", raw_text)
+    if _SMS_IGNORE_RE.search(text_no_urls):
+        return None
+
+    lines = []
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if re.search(r"^https?://", low) or low.startswith("details:") or low.startswith("check details"):
+            continue
+        lines.append(line)
+
+    if not lines:
+        return None
+
+    bank_label = _sms_bank_label(raw_text, sender)
+
+    # Формат A — оплата картой / снятие
+    payment_idx = None
+    amount_raw = ""
+    for idx, line in enumerate(lines):
+        m = _SMS_PAYMENT_RE.match(line)
+        if m:
+            payment_idx = idx
+            amount_raw = m.group(1).strip().rstrip(";")
+            break
+
+    if payment_idx is not None:
+        amount, currency, is_negative = parse_wallet_amount(amount_raw)
+        if amount is None or is_negative:
+            return None
+
+        card_idx = None
+        card_val = ""
+        for idx, line in enumerate(lines):
+            if idx == payment_idx:
+                continue
+            m = _SMS_CARD_RE.match(line)
+            if m:
+                card_idx = idx
+                card_val = sanitize_text(m.group(1), 60)
+                break
+
+        if bank_label and card_val:
+            card = f"{bank_label} {card_val}"
+        else:
+            card = bank_label or card_val
+
+        candidates = []
+        for idx, line in enumerate(lines):
+            if idx in (payment_idx, card_idx):
+                continue
+            if _SMS_BALANCE_RE.match(line) or _SMS_DATE_RE.match(line):
+                continue
+            candidates.append(line)
+
+        merchant_line = ""
+        non_short = [c for c in candidates if not re.fullmatch(r"[A-Za-z]{1,2}", c)]
+        if non_short:
+            merchant_line = non_short[0]
+        elif candidates:
+            merchant_line = candidates[0]
+
+        if ">" in merchant_line:
+            before_gt = merchant_line.split(">", 1)[0].strip()
+            if before_gt:
+                merchant_line = before_gt
+
+        merchant_raw = sanitize_text(merchant_line, 200)
+        merchant_key = normalize_merchant(merchant_raw)
+        return {
+            "amount_raw": sanitize_text(amount_raw, 64),
+            "amount": amount,
+            "currency": currency,
+            "merchant_raw": merchant_raw,
+            "merchant_key": merchant_key,
+            "card": sanitize_text(card, 100),
+        }
+
+    # Формат B — исходящий перевод (Outgoing transfer)
+    has_transfer = any(_SMS_TRANSFER_RE.match(line) for line in lines)
+    if has_transfer:
+        amount_raw = ""
+        for line in lines:
+            m = _SMS_AMOUNT_RE.match(line)
+            if m:
+                amount_raw = m.group(1).strip().rstrip(";")
+                break
+        if amount_raw:
+            amount, currency, is_negative = parse_wallet_amount(amount_raw)
+            if amount is None or is_negative:
+                return None
+            return {
+                "amount_raw": sanitize_text(amount_raw, 64),
+                "amount": amount,
+                "currency": currency,
+                "merchant_raw": "Перевод",
+                "merchant_key": "",
+                "card": sanitize_text(bank_label, 100),
+            }
+
+    return None
