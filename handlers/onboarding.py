@@ -16,11 +16,11 @@ router = Router()
 @router.message(Command("start"))
 async def start(message: Message, state: FSMContext):
     user_id = await get_internal_user_id(message.from_user.id)
-    if await get_categories(user_id, active_only=True):
+    if await get_categories(user_id, active_only=False):
         await state.clear()
         await message.answer(
             "С возвращением! Ваши категории и данные сохранены.\n"
-            "Можно сразу писать операции, например `-40 кофе`, или открыть /help.",
+            "Можно сразу писать операции, например -40 кофе, или открыть /help.",
             reply_markup=main_kb,
         )
         return

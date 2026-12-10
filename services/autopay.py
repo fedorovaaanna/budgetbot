@@ -319,34 +319,80 @@ def booking_time(ap: dict) -> datetime:
     return created
 
 
-async def ingest_payment(bot: Bot, user_id: int, base_currency: str, payload: dict) -> dict:
-    if payload.get("sms") or (payload.get("text") and not payload.get("amount")):
-        origin = "sms"
-        sms_text = str(payload.get("sms") or payload.get("text") or "")
-        sender = str(payload.get("sender") or "")
+def _merchants_match(wallet_key: str, sms_key: str) -> bool:
+    if not wallet_key or not sms_key:
+        return True
+    return wallet_key == sms_key or wallet_key in sms_key or sms_key in wallet_key
+
+
+def _extract_ingest_data(payload: dict, base_currency: str) -> tuple[str, dict | None]:
+    """Разбирает входящий payload (SMS или Apple Pay). Возвращает (статус, данные)."""
+    if "sms" in payload or ("text" in payload and not payload.get("amount")):
+        sms_raw = payload.get("sms") if "sms" in payload else payload.get("text")
+        sms_text = sms_raw if isinstance(sms_raw, str) else ""
+        sender = payload.get("sender") if isinstance(payload.get("sender"), str) else ""
         parsed = parse_bank_sms(sms_text, sender=sender)
         if parsed is None:
-            return {"ok": True, "status": "ignored_sms"}
+            return "ignored_sms", None
 
-        merchant_raw = parsed["merchant_raw"]
-        merchant_key = parsed["merchant_key"]
-        card = parsed["card"]
-        amount_raw = parsed["amount_raw"]
-        amount = parsed["amount"]
-        currency = parsed["currency"] or base_currency
-        type_ = "expense"
-    else:
-        origin = "wallet"
-        merchant_raw = sanitize_text(payload.get("merchant") or payload.get("name"), 200)
-        card = sanitize_text(payload.get("card"), 100)
-        amount_raw = sanitize_text(payload.get("amount"), 64)
+        return "ok", {
+            "origin": "sms",
+            "merchant_raw": parsed["merchant_raw"],
+            "merchant_key": parsed["merchant_key"],
+            "card": parsed["card"],
+            "amount_raw": parsed["amount_raw"],
+            "amount": parsed["amount"],
+            "currency": parsed["currency"] or base_currency,
+            "type": "expense",
+        }
 
-        amount, currency, is_negative = parse_wallet_amount(amount_raw)
-        currency = currency or base_currency
-        merchant_key = normalize_merchant(merchant_raw)
-        type_ = "income" if is_negative else "expense"
+    merchant_raw = sanitize_text(payload.get("merchant") or payload.get("name"), 200)
+    card = sanitize_text(payload.get("card"), 100)
+    amount_raw = sanitize_text(payload.get("amount"), 64)
+    if not amount_raw and not merchant_raw and not card:
+        return "ignored_empty", None
 
-    merge_target = None
+    amount, currency, is_negative = parse_wallet_amount(amount_raw)
+    return "ok", {
+        "origin": "wallet",
+        "merchant_raw": merchant_raw,
+        "merchant_key": normalize_merchant(merchant_raw),
+        "card": card,
+        "amount_raw": amount_raw,
+        "amount": amount,
+        "currency": currency or base_currency,
+        "type": "income" if is_negative else "expense",
+    }
+
+
+async def _find_cross_duplicate(
+    db, user_id: int, origin: str, type_: str, currency: str, amount: float, since_iso: str
+):
+    cur = await db.execute("""
+    SELECT id FROM auto_payments
+    WHERE user_id = ? AND origin != ? AND type = ? AND currency = ?
+      AND amount IS NOT NULL AND ABS(amount - ?) < 0.005
+      AND status != 'ignored' AND created_at >= ?
+    LIMIT 1
+    """, (user_id, origin, type_, currency, amount, since_iso))
+    return await cur.fetchone()
+
+
+async def ingest_payment(bot: Bot, user_id: int, base_currency: str, payload: dict) -> dict:
+    extract_status, data = _extract_ingest_data(payload, base_currency)
+    if data is None:
+        return {"ok": True, "status": extract_status}
+
+    origin = data["origin"]
+    merchant_raw = data["merchant_raw"]
+    merchant_key = data["merchant_key"]
+    card = data["card"]
+    amount_raw = data["amount_raw"]
+    amount = data["amount"]
+    currency = data["currency"]
+    type_ = data["type"]
+
+    merged_ap = None
     auto_id = None
 
     async with _user_locks[user_id]:
@@ -368,18 +414,14 @@ async def ingest_payment(bot: Bot, user_id: int, base_currency: str, payload: di
             # Кросс-источниковый дубль между Apple Pay и SMS
             if amount is not None:
                 cross_since = (now - timedelta(seconds=CROSS_SOURCE_DUPLICATE_WINDOW_SECONDS)).isoformat()
-                cur = await db.execute("""
-                SELECT id FROM auto_payments
-                WHERE user_id = ? AND origin != ? AND type = ? AND currency = ?
-                  AND amount IS NOT NULL AND ABS(amount - ?) < 0.01
-                  AND status != 'ignored' AND created_at >= ?
-                LIMIT 1
-                """, (user_id, origin, type_, currency, amount, cross_since))
-                cross_dup = await cur.fetchone()
+                cross_dup = await _find_cross_duplicate(
+                    db, user_id, origin, type_, currency, amount, cross_since
+                )
                 if cross_dup:
                     return {"ok": True, "status": "duplicate", "id": cross_dup[0]}
 
-            # Если Apple Pay пришёл без суммы (need_amount), а следом пришла SMS с суммой — склеиваем
+            # Если Apple Pay пришёл без суммы (need_amount), а следом пришла SMS с суммой —
+            # атомарно захватываем запись прямо под блокировкой
             if origin == "sms" and amount is not None and currency == base_currency:
                 merge_since = (now - timedelta(seconds=DUPLICATE_WINDOW_SECONDS)).isoformat()
                 db.row_factory = aiosqlite.Row
@@ -392,10 +434,27 @@ async def ingest_payment(bot: Bot, user_id: int, base_currency: str, payload: di
                 wallet_row = await cur.fetchone()
                 if wallet_row:
                     wallet_ap = dict(wallet_row)
-                    if not wallet_ap["merchant_key"] or wallet_ap["merchant_key"] == merchant_key:
-                        merge_target = wallet_ap
+                    if _merchants_match(wallet_ap["merchant_key"], merchant_key):
+                        upd = await db.execute("""
+                        UPDATE auto_payments
+                        SET amount = ?, currency = ?, status = 'new',
+                            merchant_raw = COALESCE(NULLIF(merchant_raw, ''), ?),
+                            merchant_key = COALESCE(NULLIF(merchant_key, ''), ?),
+                            card = COALESCE(NULLIF(card, ''), ?)
+                        WHERE id = ? AND status = 'need_amount'
+                        """, (amount, base_currency, merchant_raw, merchant_key, card, wallet_ap["id"]))
+                        if upd.rowcount == 1:
+                            await db.commit()
+                            wallet_ap["amount"] = amount
+                            wallet_ap["currency"] = base_currency
+                            if not wallet_ap["merchant_raw"]:
+                                wallet_ap["merchant_raw"] = merchant_raw
+                                wallet_ap["merchant_key"] = merchant_key
+                            if not wallet_ap["card"]:
+                                wallet_ap["card"] = card
+                            merged_ap = wallet_ap
 
-            if merge_target is None:
+            if merged_ap is None:
                 cur = await db.execute("""
                 INSERT INTO auto_payments (
                     user_id, merchant_raw, merchant_key, card, amount_raw,
@@ -409,9 +468,13 @@ async def ingest_payment(bot: Bot, user_id: int, base_currency: str, payload: di
                 auto_id = cur.lastrowid
                 await db.commit()
 
-    if merge_target is not None:
-        await apply_amount_answer(bot, user_id, merge_target, amount)
-        return {"ok": True, "status": "merged_amount", "id": merge_target["id"]}
+    if merged_ap is not None:
+        await edit_auto_message(
+            bot, user_id, merged_ap,
+            f"💳 {format_auto_line(merged_ap)}\n✅ Сумма: {money(amount)} {base_currency}",
+        )
+        await finalize_auto_payment(bot, user_id, merged_ap["id"])
+        return {"ok": True, "status": "merged_amount", "id": merged_ap["id"]}
 
     return await process_new_payment(bot, user_id, auto_id, base_currency)
 
@@ -543,7 +606,26 @@ async def apply_amount_answer(bot: Bot, user_id: int, ap: dict, amount: float):
     _, base_currency = await ensure_autopay_settings(user_id)
 
     if ap["status"] == "need_amount":
+        cross_since = (now_local() - timedelta(seconds=CROSS_SOURCE_DUPLICATE_WINDOW_SECONDS)).isoformat()
         async with aiosqlite.connect(DB_PATH) as db:
+            cross_dup = await _find_cross_duplicate(
+                db, user_id, ap.get("origin") or "wallet", ap["type"], base_currency, amount, cross_since
+            )
+            if cross_dup:
+                cur = await db.execute(
+                    "UPDATE auto_payments SET status = 'ignored' WHERE id = ? AND status = 'need_amount'",
+                    (ap["id"],),
+                )
+                await db.commit()
+                if cur.rowcount == 1:
+                    other_source = "Apple Pay" if (ap.get("origin") == "sms") else "SMS"
+                    await edit_auto_message(
+                        bot, user_id, ap,
+                        f"💳 {format_auto_line(ap)}\n🔁 Уже учтено через {other_source}",
+                    )
+                    return "duplicate"
+                return None
+
             cur = await db.execute("""
             UPDATE auto_payments SET amount = ?, currency = ?, status = 'new'
             WHERE id = ? AND status = 'need_amount'

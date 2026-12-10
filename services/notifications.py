@@ -3,7 +3,6 @@ import aiosqlite
 from config import DB_PATH
 from utils import today_str, now_local, days_left_in_month, money
 from services.users import get_telegram_id_by_user_id, has_access
-from services.settings import get_user_settings
 from services.family import get_user_family
 from services.stats import budget_per_day, get_personal_stats, get_family_stats, stats_balance, personal_spent_today, family_spent_today
 
@@ -87,11 +86,12 @@ async def get_or_create_daily_snapshot(scope: str, stats: dict, user_id=None, fa
     }
 
 
-def format_morning_message(title: str, snapshot: dict, spent_today: float = 0):
+def format_morning_message(title: str, snapshot: dict, spent_today: float = 0, current_balance: float | None = None):
+    available = snapshot["morning_balance"] if current_balance is None else current_balance
     spent_line = f"Уже потрачено сегодня: {money(spent_today)}\n" if spent_today > 0 else ""
     return (
         f"☀️ {title}\n\n"
-        f"Доступно сейчас: {money(snapshot['morning_balance'])}\n"
+        f"Доступно сейчас: {money(available)}\n"
         f"{spent_line}"
         f"Дней до конца месяца: {snapshot['morning_days_left']}\n"
         f"Бюджет на сегодня: {money(snapshot['morning_daily_budget'])}\n\n"
@@ -143,7 +143,10 @@ async def send_daily_notifications(bot):
                 stats = await get_personal_stats(user_id)
                 spent = await personal_spent_today(user_id)
                 snapshot = await get_or_create_daily_snapshot("personal", stats, user_id=user_id, spent_today=spent)
-                await bot.send_message(telegram_id, format_morning_message("Личный бюджет", snapshot, spent_today=spent))
+                await bot.send_message(
+                    telegram_id,
+                    format_morning_message("Личный бюджет", snapshot, spent_today=spent, current_balance=stats_balance(stats)),
+                )
                 await mark_sent(user_id, "personal", None, "morning")
 
             if personal_enabled and current_time == evening_time and not await already_sent(user_id, "personal", None, "evening"):
@@ -160,7 +163,10 @@ async def send_daily_notifications(bot):
                     stats = await get_family_stats(family_id)
                     spent = await family_spent_today(family_id)
                     snapshot = await get_or_create_daily_snapshot("family", stats, family_id=family_id, spent_today=spent)
-                    await bot.send_message(telegram_id, format_morning_message("Семейный бюджет", snapshot, spent_today=spent))
+                    await bot.send_message(
+                        telegram_id,
+                        format_morning_message("Семейный бюджет", snapshot, spent_today=spent, current_balance=stats_balance(stats)),
+                    )
                     await mark_sent(user_id, "family", family_id, "morning")
 
                 if current_time == evening_time and not await already_sent(user_id, "family", family_id, "evening"):

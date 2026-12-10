@@ -68,6 +68,22 @@ def extract_token(request: web.Request) -> str:
     return token.strip()
 
 
+STRING_FIELDS = {"sms", "text", "sender", "merchant", "name", "card"}
+
+
+def _validate_payload(data: dict) -> dict:
+    for field in STRING_FIELDS:
+        if field in data and data[field] is not None and not isinstance(data[field], str):
+            raise ValueError(f"Invalid field type: {field}")
+
+    if "amount" in data and data["amount"] is not None:
+        val = data["amount"]
+        if isinstance(val, bool) or not isinstance(val, (str, int, float)):
+            raise ValueError("Invalid field type: amount")
+
+    return data
+
+
 async def read_ingest_payload(request: web.Request) -> dict:
     if not request.can_read_body:
         return {}
@@ -75,10 +91,17 @@ async def read_ingest_payload(request: web.Request) -> dict:
     if request.content_type == "application/json":
         # parse_constant отбрасывает Infinity/NaN, которые json.loads иначе пропускает
         body = await request.json(loads=partial(json.loads, parse_constant=_reject_constant))
-        return body if isinstance(body, dict) else {}
+        if not isinstance(body, dict):
+            raise ValueError("JSON object expected")
+        return _validate_payload(body)
 
     form = await request.post()
-    return {key: str(value) for key, value in form.items()}
+    data = {}
+    for key, value in form.items():
+        if not isinstance(value, str):
+            raise ValueError("Invalid form field")
+        data[key] = value
+    return _validate_payload(data)
 
 
 async def handle_ingest(request: web.Request):

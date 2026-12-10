@@ -15,6 +15,7 @@ from autopay_parser import parse_bare_amount
 from services.users import get_internal_user_id, has_access
 from services.categories import add_category
 from services.autopay import (
+    NO_PREVIEW,
     ensure_autopay_settings,
     set_base_currency,
     get_auto_payment,
@@ -49,7 +50,7 @@ BARE_AMOUNT_RE = r"^\s*\d+(?:[.,]\d{1,2})?\s*$"
 async def safe_edit_text(message: Message, text: str, reply_markup=None):
     """Повторное нажатие той же кнопки даёт «message is not modified» — это не ошибка."""
     try:
-        await message.edit_text(text, reply_markup=reply_markup)
+        await message.edit_text(text, reply_markup=reply_markup, link_preview_options=NO_PREVIEW)
     except TelegramBadRequest:
         pass
 
@@ -112,11 +113,16 @@ async def pending_handler(message: Message):
             continue
 
         if ap["status"] == "need_amount":
-            msg = await message.answer(need_amount_text(ap, base_currency), reply_markup=need_amount_keyboard(ap["id"]))
+            msg = await message.answer(
+                need_amount_text(ap, base_currency),
+                reply_markup=need_amount_keyboard(ap["id"]),
+                link_preview_options=NO_PREVIEW,
+            )
         else:
             msg = await message.answer(
                 pending_category_text(ap),
                 reply_markup=await category_keyboard(user_id, ap["id"], ap["type"]),
+                link_preview_options=NO_PREVIEW,
             )
         await update_auto_payment(ap["id"], message_id=msg.message_id)
 
@@ -269,5 +275,7 @@ async def autopay_amount_answer(message: Message):
     result = await apply_amount_answer(message.bot, user_id, ap, amount)
     if result == "updated":
         await message.answer(f"✅ Исправила сумму: {money(amount)}", reply_markup=main_kb)
+    elif result == "duplicate":
+        await message.answer("Эта оплата уже учтена (пришла из другого источника).", reply_markup=main_kb)
     elif result is None:
         await message.answer("Эту оплату уже нельзя изменить.", reply_markup=main_kb)
